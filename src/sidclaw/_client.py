@@ -1,14 +1,16 @@
 from __future__ import annotations
 
+import math
 import time
 from typing import Any
+from urllib.parse import quote
 
 import anyio
 import httpx
 
 from ._base_client import BaseClient
 from ._constants import DEFAULT_BASE_URL, DEFAULT_MAX_RETRIES, DEFAULT_TIMEOUT
-from ._errors import ApprovalExpiredError, ApprovalTimeoutError
+from ._errors import ApprovalExpiredError, ApprovalTimeoutError, SidClawError
 from ._types import (
     ApprovalStatusResponse,
     EvaluateParams,
@@ -17,6 +19,28 @@ from ._types import (
     RecordTelemetryParams,
     WaitForApprovalOptions,
 )
+
+
+def _claim_trace(data: dict[str, Any], approval_id: str, options: WaitForApprovalOptions) -> str:
+    trace = options.get("trace_id", data.get("trace_id"))
+    if not isinstance(trace, str) or not trace or data.get("id") != approval_id or data.get("trace_id") != trace:
+        raise SidClawError("Approval does not match the evaluated action")
+    return trace
+
+
+def _claimed_response(
+    data: dict[str, Any], claim: httpx.Response, trace: str, approval_id: str
+) -> ApprovalStatusResponse:
+    receipt = claim.json()
+    if (
+        claim.status_code != 200
+        or receipt.get("claimed") is not True
+        or receipt.get("id") != approval_id
+        or receipt.get("trace_id") != trace
+        or receipt.get("status") != "approved"
+    ):
+        raise SidClawError("SidClaw did not confirm the execution claim")
+    return ApprovalStatusResponse.model_validate({**data, "status": "approved", "claimed": True})
 
 
 class SidClaw(BaseClient):
@@ -81,7 +105,7 @@ class SidClaw(BaseClient):
 
     def evaluate(self, params: EvaluateParams) -> EvaluateResponse:
         """Evaluate an action against the policy engine."""
-        body: dict[str, Any] = {"agent_id": self.agent_id, **params}
+        body: dict[str, Any] = {**params, "agent_id": self.agent_id}
         response = self._request("POST", "/api/v1/evaluate", json=body)
         return EvaluateResponse.model_validate(response.json())
 
@@ -90,10 +114,13 @@ class SidClaw(BaseClient):
         approval_request_id: str,
         options: WaitForApprovalOptions | None = None,
     ) -> ApprovalStatusResponse:
-        """Poll for approval status until decided or timeout."""
+        """Poll and claim execution once. Never retry an uncertain claim."""
         opts = options or {}
         timeout = opts.get("timeout", 300)
         poll_interval = opts.get("poll_interval", 2)
+        if not approval_request_id or not math.isfinite(timeout) or timeout <= 0:
+            raise SidClawError("Invalid approval request or timeout")
+        path = f"/api/v1/approvals/{quote(approval_request_id, safe='')}"
         start = time.monotonic()
 
         while True:
@@ -101,10 +128,29 @@ class SidClaw(BaseClient):
             if elapsed >= timeout:
                 raise ApprovalTimeoutError(approval_request_id, "unknown", timeout)
 
-            response = self._request("GET", f"/api/v1/approvals/{approval_request_id}/status")
-            status = ApprovalStatusResponse.model_validate(response.json())
+            response = self._request("GET", f"{path}/status")
+            data = response.json()
+            if data.get("status") == "ready_to_claim":
+                trace = _claim_trace(data, approval_request_id, opts)
+                remaining = timeout - (time.monotonic() - start)
+                if remaining <= 0:
+                    raise ApprovalTimeoutError(approval_request_id, trace, timeout)
+                # Send once, outside the retrying request helper.
+                claim = self._http.post(
+                    f"{path}/claim",
+                    json={"agent_id": self.agent_id, "trace_id": trace},
+                    timeout=min(remaining, self.timeout),
+                )
+                if not claim.is_success:
+                    self._handle_error_response(claim)
+                if time.monotonic() - start >= timeout:
+                    raise ApprovalTimeoutError(approval_request_id, trace, timeout)
+                return _claimed_response(data, claim, trace, approval_request_id)
 
-            if status.status in ("approved", "denied"):
+            status = ApprovalStatusResponse.model_validate(data)
+            if status.status == "approved":
+                raise SidClawError("Unexpected legacy approval without an execution claim")
+            if status.status == "denied":
                 return status
             if status.status == "expired":
                 raise ApprovalExpiredError(approval_request_id, "unknown")
@@ -184,7 +230,7 @@ class AsyncSidClaw(BaseClient):
 
     async def evaluate(self, params: EvaluateParams) -> EvaluateResponse:
         """Evaluate an action against the policy engine."""
-        body: dict[str, Any] = {"agent_id": self.agent_id, **params}
+        body: dict[str, Any] = {**params, "agent_id": self.agent_id}
         response = await self._request("POST", "/api/v1/evaluate", json=body)
         return EvaluateResponse.model_validate(response.json())
 
@@ -193,10 +239,13 @@ class AsyncSidClaw(BaseClient):
         approval_request_id: str,
         options: WaitForApprovalOptions | None = None,
     ) -> ApprovalStatusResponse:
-        """Poll for approval status until decided or timeout."""
+        """Poll and claim execution once. Never retry an uncertain claim."""
         opts = options or {}
         timeout = opts.get("timeout", 300)
         poll_interval = opts.get("poll_interval", 2)
+        if not approval_request_id or not math.isfinite(timeout) or timeout <= 0:
+            raise SidClawError("Invalid approval request or timeout")
+        path = f"/api/v1/approvals/{quote(approval_request_id, safe='')}"
         start = time.monotonic()
 
         while True:
@@ -204,10 +253,29 @@ class AsyncSidClaw(BaseClient):
             if elapsed >= timeout:
                 raise ApprovalTimeoutError(approval_request_id, "unknown", timeout)
 
-            response = await self._request("GET", f"/api/v1/approvals/{approval_request_id}/status")
-            status = ApprovalStatusResponse.model_validate(response.json())
+            response = await self._request("GET", f"{path}/status")
+            data = response.json()
+            if data.get("status") == "ready_to_claim":
+                trace = _claim_trace(data, approval_request_id, opts)
+                remaining = timeout - (time.monotonic() - start)
+                if remaining <= 0:
+                    raise ApprovalTimeoutError(approval_request_id, trace, timeout)
+                # Send once, outside the retrying request helper.
+                claim = await self._http.post(
+                    f"{path}/claim",
+                    json={"agent_id": self.agent_id, "trace_id": trace},
+                    timeout=min(remaining, self.timeout),
+                )
+                if not claim.is_success:
+                    self._handle_error_response(claim)
+                if time.monotonic() - start >= timeout:
+                    raise ApprovalTimeoutError(approval_request_id, trace, timeout)
+                return _claimed_response(data, claim, trace, approval_request_id)
 
-            if status.status in ("approved", "denied"):
+            status = ApprovalStatusResponse.model_validate(data)
+            if status.status == "approved":
+                raise SidClawError("Unexpected legacy approval without an execution claim")
+            if status.status == "denied":
                 return status
             if status.status == "expired":
                 raise ApprovalExpiredError(approval_request_id, "unknown")

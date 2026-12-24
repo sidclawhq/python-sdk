@@ -120,7 +120,11 @@ def _evaluate_sync(
 
     status = client.wait_for_approval(
         decision.approval_request_id,
-        {"timeout": timeout, "poll_interval": poll_interval},
+        {
+            "trace_id": decision.trace_id,
+            "timeout": timeout,
+            "poll_interval": poll_interval,
+        },
     )
 
     if status.status == "approved":
@@ -180,7 +184,11 @@ async def _evaluate_async(
 
     status = await client.wait_for_approval(
         decision.approval_request_id,
-        {"timeout": timeout, "poll_interval": poll_interval},
+        {
+            "trace_id": decision.trace_id,
+            "timeout": timeout,
+            "poll_interval": poll_interval,
+        },
     )
 
     if status.status == "approved":

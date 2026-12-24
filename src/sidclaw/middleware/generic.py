@@ -60,7 +60,9 @@ def with_governance(
                         "Approval required but no request ID",
                         trace_id=decision.trace_id,
                     )
-                approval = client.wait_for_approval(decision.approval_request_id)
+                approval = client.wait_for_approval(
+                    decision.approval_request_id, {"trace_id": decision.trace_id}
+                )
                 if approval.status == "denied":
                     raise ActionDeniedError(
                         f"Denied by reviewer: {approval.decision_note or 'No reason'}",
@@ -130,7 +132,9 @@ def async_with_governance(
                         "Approval required but no request ID",
                         trace_id=decision.trace_id,
                     )
-                approval = await client.wait_for_approval(decision.approval_request_id)
+                approval = await client.wait_for_approval(
+                    decision.approval_request_id, {"trace_id": decision.trace_id}
+                )
                 if approval.status == "denied":
                     raise ActionDeniedError(
                         f"Denied by reviewer: {approval.decision_note or 'No reason'}",

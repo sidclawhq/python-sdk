@@ -61,15 +61,23 @@ class TestAsyncWaitForApproval:
                 200,
                 json={
                     "id": "a-1",
-                    "status": "approved",
+                    "status": "ready_to_claim",
+                    "trace_id": "trace-1",
                     "decided_at": "2026-01-01T00:00:00Z",
                     "approver_name": "Admin",
                     "decision_note": "ok",
                 },
             )
         )
+        claim = async_mock_api.post("/api/v1/approvals/a-1/claim").mock(
+            return_value=httpx.Response(
+                200, json={"id": "a-1", "trace_id": "trace-1", "status": "approved", "claimed": True}
+            )
+        )
         result = await async_client.wait_for_approval("a-1")
         assert result.status == "approved"
+        assert result.claimed is True
+        assert claim.call_count == 1
 
     async def test_timeout(self, async_client, async_mock_api):
         async_mock_api.get("/api/v1/approvals/a-1/status").mock(

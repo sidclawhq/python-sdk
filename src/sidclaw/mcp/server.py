@@ -122,7 +122,11 @@ class GovernanceMCPServer:
                     try:
                         approval = await self.sidclaw.wait_for_approval(
                             decision.approval_request_id or "",
-                            {"timeout": self.config.approval_block_timeout, "poll_interval": 1},
+                            {
+                                "trace_id": decision.trace_id,
+                                "timeout": self.config.approval_block_timeout,
+                                "poll_interval": 1,
+                            },
                         )
                         if approval.status == "approved":
                             pass  # Fall through to forward

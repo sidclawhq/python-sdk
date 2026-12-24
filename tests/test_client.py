@@ -308,15 +308,23 @@ class TestWaitForApproval:
                 200,
                 json={
                     "id": "approval-1",
-                    "status": "approved",
+                    "status": "ready_to_claim",
+                    "trace_id": "trace-1",
                     "decided_at": "2026-01-01T00:00:00Z",
                     "approver_name": "Admin",
                     "decision_note": "Looks good",
                 },
             )
         )
+        claim = mock_api.post("/api/v1/approvals/approval-1/claim").mock(
+            return_value=httpx.Response(
+                200, json={"id": "approval-1", "trace_id": "trace-1", "status": "approved", "claimed": True}
+            )
+        )
         result = client.wait_for_approval("approval-1")
         assert result.status == "approved"
+        assert result.claimed is True
+        assert claim.call_count == 1
         assert result.approver_name == "Admin"
 
     def test_wait_for_approval_denied(self, client, mock_api):

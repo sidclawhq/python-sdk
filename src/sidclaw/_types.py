@@ -71,11 +71,14 @@ class EvaluateResponse(BaseModel):
 class ApprovalStatusResponse(BaseModel):
     id: str
     status: ApprovalStatus
+    claimed: bool = False
+    trace_id: str | None = None
     decided_at: str | None = None
     approver_name: str | None = None
     decision_note: str | None = None
 
 
 class WaitForApprovalOptions(TypedDict, total=False):
+    trace_id: str  # original evaluation when available
     timeout: float  # seconds, default 300
     poll_interval: float  # seconds, default 2

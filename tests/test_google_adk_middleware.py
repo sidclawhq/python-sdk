@@ -67,7 +67,8 @@ def _approval_approved_response():
         200,
         json={
             "id": "approval-1",
-            "status": "approved",
+            "status": "ready_to_claim",
+            "trace_id": "trace-3",
             "decided_at": "2026-03-25T00:00:00Z",
             "approver_name": "admin",
             "decision_note": "Looks good",
@@ -173,6 +174,11 @@ class TestGovernGoogleADKToolSync:
     def test_approval_required_approved(self, client: SidClaw, mock_api: respx.MockRouter):
         mock_api.post("/api/v1/evaluate").mock(return_value=_approval_required_response())
         mock_api.get("/api/v1/approvals/approval-1/status").mock(return_value=_approval_approved_response())
+        mock_api.post("/api/v1/approvals/approval-1/claim").mock(
+            return_value=httpx.Response(
+                200, json={"id": "approval-1", "trace_id": "trace-3", "status": "approved", "claimed": True}
+            )
+        )
         mock_api.post("/api/v1/traces/trace-3/outcome").mock(return_value=_outcome_response())
 
         tool = MockGoogleADKTool()
@@ -317,6 +323,11 @@ class TestGovernGoogleADKToolAsync:
     async def test_approval_flow(self, async_client: AsyncSidClaw, mock_api: respx.MockRouter):
         mock_api.post("/api/v1/evaluate").mock(return_value=_approval_required_response())
         mock_api.get("/api/v1/approvals/approval-1/status").mock(return_value=_approval_approved_response())
+        mock_api.post("/api/v1/approvals/approval-1/claim").mock(
+            return_value=httpx.Response(
+                200, json={"id": "approval-1", "trace_id": "trace-3", "status": "approved", "claimed": True}
+            )
+        )
         mock_api.post("/api/v1/traces/trace-3/outcome").mock(return_value=_outcome_response())
 
         tool = MockGoogleADKToolAsync()
