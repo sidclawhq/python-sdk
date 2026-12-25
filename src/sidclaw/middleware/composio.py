@@ -328,10 +328,16 @@ def create_composio_governance_modifiers(
 ) -> dict[str, Any]:
     """Create ``before_execute`` and ``after_execute`` modifier functions.
 
-    These can be used with Composio's modifier/interceptor system::
+    Pass them to Composio's own decorators::
 
-        modifiers = create_composio_governance_modifiers(client)
-        result = composio.tools.execute("GITHUB_CREATE_ISSUE", ..., **modifiers)
+        from composio import after_execute, before_execute
+
+        governance = create_composio_governance_modifiers(client)
+        modifiers = [
+            before_execute(governance["before_execute"]),
+            after_execute(governance["after_execute"]),
+        ]
+        result = composio.tools.execute("GITHUB_CREATE_ISSUE", ..., modifiers=modifiers)
     """
     inflight: dict[str, str] = {}  # toolSlug -> trace_id
 
@@ -353,7 +359,12 @@ def create_composio_governance_modifiers_async(
     client: AsyncSidClaw,
     config: ComposioGovernanceConfig | None = None,
 ) -> dict[str, Any]:
-    """Create async ``before_execute`` and ``after_execute`` modifier functions."""
+    """Create async ``before_execute`` and ``after_execute`` functions to await yourself.
+
+    Composio calls modifiers synchronously, so it can't use these and the call
+    fails. For ``composio.tools.execute(modifiers=...)``, use
+    :func:`create_composio_governance_modifiers` with a ``SidClaw`` client.
+    """
     inflight: dict[str, str] = {}
 
     async def before_execute(tool: str, toolkit: str, params: Any) -> Any:

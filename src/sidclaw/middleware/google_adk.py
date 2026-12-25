@@ -21,14 +21,17 @@ Usage (async):
 """
 from __future__ import annotations
 
+import copy
 import functools
+import inspect
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 from typing import Any
 
 from .._client import AsyncSidClaw, SidClaw
 from .._errors import ActionDeniedError
 from .._types import DataClassification, EvaluateParams, EvaluateResponse
-from ._base import record_outcome_async, record_outcome_sync
+from ._base import govern_async, json_safe, off_loop, record_outcome_off_loop, record_outcome_sync
 
 # ---------------------------------------------------------------------------
 # Config
@@ -63,6 +66,11 @@ class GoogleADKGovernanceConfig:
 # ---------------------------------------------------------------------------
 
 
+def _policy_params(params: dict[str, Any]) -> Any:
+    """The arguments the model chose, without the ToolContext and streams ADK adds."""
+    return json_safe({k: v for k, v in params.items() if not type(v).__module__.startswith("google.adk")})
+
+
 def _resolve_classification(
     tool_name: str,
     config: GoogleADKGovernanceConfig | None,
@@ -91,7 +99,7 @@ def _evaluate_sync(
             data_classification=classification,
             context={
                 "google_adk_tool": tool_name,
-                "params": params if isinstance(params, dict) else {"raw": str(params)},
+                "params": _policy_params(params) if isinstance(params, dict) else {"raw": str(params)},
             },
         )
     )
@@ -155,7 +163,7 @@ async def _evaluate_async(
             data_classification=classification,
             context={
                 "google_adk_tool": tool_name,
-                "params": params if isinstance(params, dict) else {"raw": str(params)},
+                "params": _policy_params(params) if isinstance(params, dict) else {"raw": str(params)},
             },
         )
     )
@@ -203,7 +211,104 @@ async def _evaluate_async(
 
 
 # ---------------------------------------------------------------------------
-# Public API: govern_google_adk_tool (sync)
+# Wrapping
+# ---------------------------------------------------------------------------
+
+
+def _govern_fn(
+    client: SidClaw | AsyncSidClaw,
+    name: str,
+    fn: Callable[..., Any],
+    config: GoogleADKGovernanceConfig | None,
+) -> Callable[..., Any]:
+    """Govern a function, keeping its kind: ADK treats sync, async and streaming functions differently."""
+
+    def evaluate(*args: Any, **kwargs: Any) -> Any:
+        params = kwargs if kwargs else (args[0] if args else {})
+        if isinstance(client, AsyncSidClaw):
+            return _evaluate_async(client, name, params, config)
+        return _evaluate_sync(client, name, params, config)
+
+    if inspect.isasyncgenfunction(fn):
+
+        @functools.wraps(fn)
+        async def governed_stream(*args: Any, **kwargs: Any) -> AsyncIterator[Any]:
+            decision = await off_loop(client, evaluate, *args, **kwargs)
+            try:
+                async for item in fn(*args, **kwargs):
+                    yield item
+            except Exception as e:
+                await record_outcome_off_loop(client, decision.trace_id, e)
+                raise
+            await record_outcome_off_loop(client, decision.trace_id)
+
+        return governed_stream
+
+    if inspect.iscoroutinefunction(fn):
+        return govern_async(fn, client, evaluate)
+
+    if isinstance(client, AsyncSidClaw):
+
+        @functools.wraps(fn)
+        async def call(*args: Any, **kwargs: Any) -> Any:
+            result = fn(*args, **kwargs)
+            return await result if inspect.isawaitable(result) else result
+
+        return govern_async(call, client, evaluate)
+
+    sync_client = client
+
+    @functools.wraps(fn)
+    def governed_fn(*args: Any, **kwargs: Any) -> Any:
+        decision = evaluate(*args, **kwargs)
+        try:
+            result = fn(*args, **kwargs)
+        except Exception as e:
+            record_outcome_sync(sync_client, decision.trace_id, e)
+            raise
+        record_outcome_sync(sync_client, decision.trace_id)
+        return result
+
+    return governed_fn
+
+
+def _govern(
+    client: SidClaw | AsyncSidClaw,
+    tool: Any,
+    config: GoogleADKGovernanceConfig | None,
+) -> Any:
+    name: str = getattr(tool, "name", getattr(tool, "__name__", "unknown_tool"))
+
+    # ADK tool objects: a governed copy, so agents still find the declaration.
+    if callable(getattr(tool, "run_async", None)):
+        governed_tool = copy.copy(tool)
+        if callable(getattr(tool, "func", None)):
+            # FunctionTool calls func from run_async and from its live-streaming path.
+            governed_tool.func = _govern_fn(client, name, tool.func, config)
+        else:
+
+            def evaluate(*, args: dict[str, Any], tool_context: Any) -> Any:
+                if isinstance(client, AsyncSidClaw):
+                    return _evaluate_async(client, name, args, config)
+                return _evaluate_sync(client, name, args, config)
+
+            governed_tool.run_async = govern_async(tool.run_async, client, evaluate)
+        governed_tool.__sidclaw_governed = True
+        return governed_tool
+
+    fn = tool.execute if hasattr(tool, "execute") else tool
+    if not callable(fn):
+        raise TypeError(f"Cannot govern {name!r}: expected an ADK tool or a function")
+
+    governed: Any = _govern_fn(client, name, fn, config)
+    governed.name = name
+    governed.description = getattr(tool, "description", getattr(tool, "__doc__", "") or "")
+    governed.__sidclaw_governed = True
+    return governed
+
+
+# ---------------------------------------------------------------------------
+# Public API: govern_google_adk_tool / govern_google_adk_tool_async
 # ---------------------------------------------------------------------------
 
 
@@ -212,68 +317,25 @@ def govern_google_adk_tool(
     tool: Any,
     config: GoogleADKGovernanceConfig | None = None,
 ) -> Any:
-    """Wrap a Google ADK tool with SidClaw governance.
+    """Wrap a Google ADK tool with SidClaw governance, using a sync client.
 
-    The tool's callable is intercepted: before execution, SidClaw evaluates the
-    policy. On allow, executes. On deny, raises ``ActionDeniedError``. On
-    ``approval_required``, waits (configurable).
+    Takes a plain function or an ADK tool object (``FunctionTool``,
+    ``AgentTool``, ...) and returns the same kind of thing for your agent's
+    ``tools``. On allow, it runs and the outcome is recorded. On deny, raises
+    ``ActionDeniedError``. On ``approval_required``, waits (configurable).
 
-    Works with both decorated function tools and class-based tools that have a
-    ``name`` attribute and are callable.
-
-    Returns an object with the same ``name`` and ``description`` that is callable.
+    Toolsets, such as ``McpToolset``, can't be wrapped; wrap their tools.
 
     Example::
 
-        from sidclaw import SidClaw
-        from sidclaw.middleware.google_adk import govern_google_adk_tool
-
-        client = SidClaw(api_key="...", agent_id="my-agent")
-
-        @Tool(name="search_docs", description="Search documentation")
         def search_docs(query: str) -> str:
+            # Search documentation
             return do_search(query)
 
-        governed = govern_google_adk_tool(client, search_docs)
-        result = governed(query="hello")  # Goes through SidClaw policy first
+        client = SidClaw(api_key="...", agent_id="my-agent")
+        agent = Agent(name="docs", model="...", tools=[govern_google_adk_tool(client, search_docs)])
     """
-    tool_name: str = getattr(tool, "name", getattr(tool, "__name__", "unknown_tool"))
-    tool_description: str = getattr(tool, "description", getattr(tool, "__doc__", "") or "")
-
-    # The underlying callable: either tool itself if callable, or tool.execute
-    if callable(tool) and not hasattr(tool, "execute"):
-        original_fn = tool
-    elif hasattr(tool, "execute"):
-        original_fn = tool.execute
-    else:
-        original_fn = tool
-
-    @functools.wraps(original_fn)
-    def governed_fn(*args: Any, **kwargs: Any) -> Any:
-        # Build params context from kwargs or args
-        params = kwargs if kwargs else (args[0] if args else {})
-
-        decision = _evaluate_sync(client, tool_name, params, config)
-
-        try:
-            result = original_fn(*args, **kwargs)
-            record_outcome_sync(client, decision.trace_id)
-            return result
-        except Exception as e:
-            record_outcome_sync(client, decision.trace_id, e)
-            raise
-
-    # Preserve tool metadata
-    governed_fn.name = tool_name  # type: ignore[attr-defined]
-    governed_fn.description = tool_description  # type: ignore[attr-defined]
-    governed_fn.__sidclaw_governed = True  # type: ignore[attr-defined]
-
-    return governed_fn
-
-
-# ---------------------------------------------------------------------------
-# Public API: govern_google_adk_tool_async
-# ---------------------------------------------------------------------------
+    return _govern(client, tool, config)
 
 
 def govern_google_adk_tool_async(
@@ -281,54 +343,11 @@ def govern_google_adk_tool_async(
     tool: Any,
     config: GoogleADKGovernanceConfig | None = None,
 ) -> Any:
-    """Wrap a Google ADK tool with async SidClaw governance.
+    """Like :func:`govern_google_adk_tool`, with an ``AsyncSidClaw`` client.
 
-    Async version of :func:`govern_google_adk_tool`.
-
-    Example::
-
-        from sidclaw import AsyncSidClaw
-        from sidclaw.middleware.google_adk import govern_google_adk_tool_async
-
-        client = AsyncSidClaw(api_key="...", agent_id="my-agent")
-        governed = govern_google_adk_tool_async(client, search_docs)
-        result = await governed(query="hello")
+    A sync function becomes async.
     """
-    tool_name: str = getattr(tool, "name", getattr(tool, "__name__", "unknown_tool"))
-    tool_description: str = getattr(tool, "description", getattr(tool, "__doc__", "") or "")
-
-    # The underlying callable
-    if callable(tool) and not hasattr(tool, "execute"):
-        original_fn = tool
-    elif hasattr(tool, "execute"):
-        original_fn = tool.execute
-    else:
-        original_fn = tool
-
-    @functools.wraps(original_fn)
-    async def governed_fn(*args: Any, **kwargs: Any) -> Any:
-        params = kwargs if kwargs else (args[0] if args else {})
-
-        decision = await _evaluate_async(client, tool_name, params, config)
-
-        try:
-            result_or_coro = original_fn(*args, **kwargs)
-            if hasattr(result_or_coro, "__await__"):
-                result = await result_or_coro
-            else:
-                result = result_or_coro
-            await record_outcome_async(client, decision.trace_id)
-            return result
-        except Exception as e:
-            await record_outcome_async(client, decision.trace_id, e)
-            raise
-
-    # Preserve tool metadata
-    governed_fn.name = tool_name  # type: ignore[attr-defined]
-    governed_fn.description = tool_description  # type: ignore[attr-defined]
-    governed_fn.__sidclaw_governed = True  # type: ignore[attr-defined]
-
-    return governed_fn
+    return _govern(client, tool, config)
 
 
 # ---------------------------------------------------------------------------

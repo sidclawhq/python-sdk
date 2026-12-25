@@ -1,17 +1,30 @@
-"""OpenAI Agents SDK governance wrapper.
+"""OpenAI tool governance wrappers.
 
-Usage:
+For the OpenAI Agents SDK (``openai-agents``)::
+
+    from agents import Agent, function_tool
+    from sidclaw.middleware.openai_agents import govern_agents_tool
+
+    @function_tool
+    def send_email(to: str) -> str: ...
+
+    agent = Agent(name="mail", tools=[govern_agents_tool(send_email, client=client)])
+
+For function definitions you pass to the OpenAI API yourself::
+
     from sidclaw.middleware.openai_agents import govern_function_tool
-    result = govern_function_tool(tool_def, handler, client=client)
+    tool, handler = govern_function_tool(tool_def, handler, client=client)
 """
 from __future__ import annotations
 
+import copy
+import json
 from collections.abc import Callable
 from typing import Any, TypedDict
 
-from .._client import AsyncSidClaw
+from .._client import AsyncSidClaw, SidClaw
 from .._types import DataClassification
-from ._base import evaluate_governance_async, record_outcome_async
+from ._base import evaluate_governance_async, evaluate_governance_sync, govern_async, record_outcome_async
 
 
 class FunctionDef(TypedDict, total=False):
@@ -64,3 +77,40 @@ def govern_function_tool(
             raise
 
     return tool, governed_handler
+
+
+def govern_agents_tool(
+    tool: Any,
+    *,
+    client: SidClaw | AsyncSidClaw,
+    target_integration: str | None = None,
+    resource_scope: str = "*",
+    data_classification: DataClassification = "internal",
+) -> Any:
+    """Wrap an OpenAI Agents SDK ``FunctionTool`` with SidClaw governance.
+
+    Returns a governed copy for your agent's ``tools``. Raises
+    ``ActionDeniedError`` on ``deny`` and on ``approval_required``. Hosted tools,
+    such as ``WebSearchTool``, run at OpenAI and can't be wrapped.
+    """
+    if not callable(getattr(tool, "on_invoke_tool", None)):
+        raise TypeError(f"Cannot govern {getattr(tool, 'name', tool)!r}: it is not a FunctionTool")
+
+    def evaluate(_ctx: Any, tool_input: str) -> Any:
+        try:
+            parsed = json.loads(tool_input) if tool_input else {}
+        except ValueError:
+            parsed = tool_input
+        check = evaluate_governance_async if isinstance(client, AsyncSidClaw) else evaluate_governance_sync
+        return check(
+            client,  # type: ignore[arg-type]
+            tool.name,
+            target_integration=target_integration or tool.name,
+            resource_scope=resource_scope,
+            data_classification=data_classification,
+            context={"input": parsed, "tool_description": tool.description or ""},
+        )
+
+    governed = copy.copy(tool)
+    governed.on_invoke_tool = govern_async(tool.on_invoke_tool, client, evaluate)
+    return governed

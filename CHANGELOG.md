@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.3.2 (2026-12-25)
+
+Fixed:
+- Claude Agent SDK: `govern_claude_agent_tool` and its variants work with tools made by `claude_agent_sdk.tool`. They return a governed copy for `create_sdk_mcp_server`. Before, the wrapper had no `handler`.
+- Google ADK: tool objects such as `FunctionTool` and `BaseTool` subclasses work, as do async and streaming functions. ADK's `ToolContext` is no longer sent as part of the policy context.
+- Both raise `TypeError` for objects they cannot govern.
+- Composio: documented how to use the governance modifiers, and that Composio cannot call the async ones.
+
+Added:
+- `govern_agents_tool` for `FunctionTool` from the OpenAI Agents SDK.
+
 ## 0.3.1 (2026-12-25)
 
 Fixed:

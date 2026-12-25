@@ -1,6 +1,11 @@
 from __future__ import annotations
 
+import functools
+import json
+from collections.abc import Awaitable, Callable
 from typing import Any
+
+import anyio.to_thread
 
 from .._client import AsyncSidClaw, SidClaw
 from .._errors import ActionDeniedError
@@ -133,3 +138,53 @@ async def record_outcome_async(client: AsyncSidClaw, trace_id: str, error: Excep
         await client.record_outcome(trace_id, {"status": "error", "metadata": {"error": str(error)}})
     else:
         await client.record_outcome(trace_id, {"status": "success"})
+
+
+def json_safe(value: Any) -> Any:
+    """Make tool arguments safe to send as evaluation context."""
+    return json.loads(json.dumps(value, default=str))
+
+
+async def off_loop(
+    client: SidClaw | AsyncSidClaw, evaluate: Callable[..., Any], *args: Any, **kwargs: Any
+) -> EvaluateResponse:
+    """Call ``evaluate`` from async code. With a sync client it runs in a worker
+    thread, because it blocks: on HTTP, and for minutes while it waits for an approval.
+    """
+    if isinstance(client, AsyncSidClaw):
+        decision: EvaluateResponse = await evaluate(*args, **kwargs)
+        return decision
+    return await anyio.to_thread.run_sync(functools.partial(evaluate, *args, **kwargs))
+
+
+async def record_outcome_off_loop(
+    client: SidClaw | AsyncSidClaw, trace_id: str, error: Exception | None = None
+) -> None:
+    """Record an outcome from async code with either client."""
+    if isinstance(client, AsyncSidClaw):
+        await record_outcome_async(client, trace_id, error)
+    else:
+        await anyio.to_thread.run_sync(record_outcome_sync, client, trace_id, error)
+
+
+def govern_async(
+    original: Callable[..., Awaitable[Any]],
+    client: SidClaw | AsyncSidClaw,
+    evaluate: Callable[..., Any],
+) -> Callable[..., Awaitable[Any]]:
+    """Wrap an async function. ``evaluate`` gets the call's arguments and returns
+    the decision, or an awaitable of it for ``AsyncSidClaw``.
+    """
+
+    @functools.wraps(original)
+    async def governed(*args: Any, **kwargs: Any) -> Any:
+        decision = await off_loop(client, evaluate, *args, **kwargs)
+        try:
+            result = await original(*args, **kwargs)
+        except Exception as e:
+            await record_outcome_off_loop(client, decision.trace_id, e)
+            raise
+        await record_outcome_off_loop(client, decision.trace_id)
+        return result
+
+    return governed

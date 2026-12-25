@@ -108,10 +108,13 @@ governed_tool = govern_crewai_tool(my_tool, client=client)
 ### OpenAI Agents SDK
 
 ```python
-from sidclaw.middleware.openai_agents import govern_function_tool
+from sidclaw.middleware.openai_agents import govern_agents_tool
 
-tool, handler = govern_function_tool(tool_def, my_handler, client=async_client)
+agent = Agent(name="mail", tools=[govern_agents_tool(send_email, client=client)])
 ```
+
+For function definitions you pass to the OpenAI API yourself, use
+`tool, handler = govern_function_tool(tool_def, my_handler, client=async_client)`.
 
 ### MCP Governance Proxy
 

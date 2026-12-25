@@ -3,32 +3,33 @@
 Wraps Claude Agent SDK tool execution with SidClaw policy evaluation, approval
 handling, and audit trail recording.
 
-Usage (sync):
-    from sidclaw import SidClaw
-    from sidclaw.middleware.claude_agent_sdk import govern_claude_agent_tool
-
-    client = SidClaw(api_key="...", agent_id="my-agent")
-    governed = govern_claude_agent_tool(client, search_tool)
-    result = governed.execute(query="test")
-
-Usage (async):
+Usage:
+    from claude_agent_sdk import create_sdk_mcp_server, tool
     from sidclaw import AsyncSidClaw
     from sidclaw.middleware.claude_agent_sdk import govern_claude_agent_tool_async
 
+    @tool("search", "Search the docs", {"query": str})
+    async def search(args):
+        return {"content": [{"type": "text", "text": do_search(args["query"])}]}
+
     client = AsyncSidClaw(api_key="...", agent_id="my-agent")
-    governed = govern_claude_agent_tool_async(client, search_tool)
-    result = await governed.execute(query="test")
+    governed = govern_claude_agent_tool_async(client, search)
+    server = create_sdk_mcp_server("docs", tools=[governed])
+
+``govern_claude_agent_tool`` does the same with the sync ``SidClaw`` client.
+Custom objects with an ``execute`` method instead of ``handler`` work too.
 """
 from __future__ import annotations
 
+import copy
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from .._client import AsyncSidClaw, SidClaw
 from .._errors import ActionDeniedError
 from .._types import DataClassification, EvaluateParams, EvaluateResponse
-from ._base import record_outcome_async, record_outcome_sync
+from ._base import govern_async, json_safe, record_outcome_async, record_outcome_sync
 
 # ---------------------------------------------------------------------------
 # Config
@@ -81,7 +82,7 @@ def _evaluate_sync(
             context={
                 "framework": "claude_agent_sdk",
                 "tool_name": tool_name,
-                "args": args if isinstance(args, dict) else {"raw": str(args)},
+                "args": json_safe(args) if isinstance(args, dict) else {"raw": str(args)},
             },
         )
     )
@@ -142,7 +143,7 @@ async def _evaluate_async(
             context={
                 "framework": "claude_agent_sdk",
                 "tool_name": tool_name,
-                "args": args if isinstance(args, dict) else {"raw": str(args)},
+                "args": json_safe(args) if isinstance(args, dict) else {"raw": str(args)},
             },
         )
     )
@@ -267,8 +268,39 @@ class GovernedClaudeAgentToolAsync:
             raise
 
 
+def _govern(
+    client: SidClaw | AsyncSidClaw,
+    tool: Any,
+    config: ClaudeAgentGovernanceConfig | None,
+) -> Any:
+    name: str = getattr(tool, "name", "unknown")
+
+    # Tools made with claude_agent_sdk's @tool: a copy with a governed handler,
+    # so create_sdk_mcp_server still finds input_schema and annotations.
+    handler = getattr(tool, "handler", None)
+    if callable(handler):
+        governed = copy.copy(tool)
+        if isinstance(client, AsyncSidClaw):
+            async_client = client
+            governed.handler = govern_async(
+                handler, client, lambda args: _evaluate_async(async_client, name, args, config)
+            )
+        else:
+            sync_client = client
+            governed.handler = govern_async(
+                handler, client, lambda args: _evaluate_sync(sync_client, name, args, config)
+            )
+        return governed
+
+    if not callable(getattr(tool, "execute", None)):
+        raise TypeError(f"Cannot govern tool {name!r}: it has no handler or execute function")
+    if isinstance(client, AsyncSidClaw):
+        return GovernedClaudeAgentToolAsync(client, tool, config)
+    return GovernedClaudeAgentTool(client, tool, config)
+
+
 # ---------------------------------------------------------------------------
-# Public API: govern_claude_agent_tool
+# Public API
 # ---------------------------------------------------------------------------
 
 
@@ -276,110 +308,52 @@ def govern_claude_agent_tool(
     client: SidClaw,
     tool: Any,
     config: ClaudeAgentGovernanceConfig | None = None,
-) -> GovernedClaudeAgentTool:
-    """Wrap a Claude Agent SDK tool with SidClaw governance (sync).
+) -> Any:
+    """Wrap a Claude Agent SDK tool with SidClaw governance, using a sync client.
 
-    Returns a new tool-like object that evaluates governance before
-    executing the original tool. On allow, executes and records success.
-    On deny, raises ``ActionDeniedError``. On ``approval_required``, waits
-    for approval (configurable).
+    On allow, the tool runs and the outcome is recorded. On deny, raises
+    ``ActionDeniedError``, which the SDK reports to Claude as a tool error. On
+    ``approval_required``, waits for the approval (configurable).
 
     Args:
-        client: A sync SidClaw client.
-        tool: A Claude Agent SDK tool (duck-typed: must have ``name`` and ``execute``).
+        client: A sync SidClaw client. It never blocks the event loop.
+        tool: A tool made with ``claude_agent_sdk.tool``, or an object with
+            ``name`` and ``execute``.
         config: Optional governance configuration.
 
     Returns:
-        A governed wrapper with the same ``name``, ``description``, and ``parameters``.
-
-    Example::
-
-        from sidclaw import SidClaw
-        from sidclaw.middleware.claude_agent_sdk import govern_claude_agent_tool
-
-        client = SidClaw(api_key="...", agent_id="my-agent")
-        governed = govern_claude_agent_tool(client, search_tool)
-        result = governed.execute(query="test")
+        For Claude Agent SDK tools, a copy of the tool for
+        ``create_sdk_mcp_server``. For other objects, a wrapper with ``execute``.
     """
-    return GovernedClaudeAgentTool(client, tool, config)
+    return _govern(client, tool, config)
 
 
 def govern_claude_agent_tool_async(
     client: AsyncSidClaw,
     tool: Any,
     config: ClaudeAgentGovernanceConfig | None = None,
-) -> GovernedClaudeAgentToolAsync:
-    """Wrap a Claude Agent SDK tool with SidClaw governance (async).
-
-    Returns a new tool-like object that evaluates governance before
-    executing the original tool asynchronously.
-
-    Args:
-        client: An async SidClaw client.
-        tool: A Claude Agent SDK tool (duck-typed: must have ``name`` and ``execute``).
-        config: Optional governance configuration.
-
-    Returns:
-        A governed wrapper with the same ``name``, ``description``, and ``parameters``.
-
-    Example::
-
-        from sidclaw import AsyncSidClaw
-        from sidclaw.middleware.claude_agent_sdk import govern_claude_agent_tool_async
-
-        client = AsyncSidClaw(api_key="...", agent_id="my-agent")
-        governed = govern_claude_agent_tool_async(client, search_tool)
-        result = await governed.execute(query="test")
-    """
-    return GovernedClaudeAgentToolAsync(client, tool, config)
+) -> Any:
+    """Like :func:`govern_claude_agent_tool`, with an ``AsyncSidClaw`` client."""
+    return _govern(client, tool, config)
 
 
-# ---------------------------------------------------------------------------
-# Public API: govern_claude_agent_tools / govern_claude_agent_tools_async
-# ---------------------------------------------------------------------------
+def _config_for(tool: Any, config: ClaudeAgentGovernanceConfig | None) -> ClaudeAgentGovernanceConfig:
+    return replace(config or ClaudeAgentGovernanceConfig(), target_integration=getattr(tool, "name", "unknown"))
 
 
 def govern_claude_agent_tools(
     client: SidClaw,
     tools: Sequence[Any],
     config: ClaudeAgentGovernanceConfig | None = None,
-) -> list[GovernedClaudeAgentTool]:
-    """Wrap all tools in a sequence with SidClaw governance (sync).
-
-    Uses each tool's name as the target integration unless overridden in config.
-    """
-    results: list[GovernedClaudeAgentTool] = []
-    for tool in tools:
-        tool_config = ClaudeAgentGovernanceConfig(
-            data_classification=config.data_classification if config else "internal",
-            resource_scope=config.resource_scope if config else "claude_agent",
-            target_integration=getattr(tool, "name", "unknown"),
-            wait_for_approval=config.wait_for_approval if config else True,
-            approval_timeout_seconds=config.approval_timeout_seconds if config else 300.0,
-            approval_poll_interval_seconds=config.approval_poll_interval_seconds if config else 2.0,
-        )
-        results.append(GovernedClaudeAgentTool(client, tool, tool_config))
-    return results
+) -> list[Any]:
+    """Wrap all tools in a sequence, using each tool's name as the target integration."""
+    return [_govern(client, tool, _config_for(tool, config)) for tool in tools]
 
 
 def govern_claude_agent_tools_async(
     client: AsyncSidClaw,
     tools: Sequence[Any],
     config: ClaudeAgentGovernanceConfig | None = None,
-) -> list[GovernedClaudeAgentToolAsync]:
-    """Wrap all tools in a sequence with SidClaw governance (async).
-
-    Uses each tool's name as the target integration unless overridden in config.
-    """
-    results: list[GovernedClaudeAgentToolAsync] = []
-    for tool in tools:
-        tool_config = ClaudeAgentGovernanceConfig(
-            data_classification=config.data_classification if config else "internal",
-            resource_scope=config.resource_scope if config else "claude_agent",
-            target_integration=getattr(tool, "name", "unknown"),
-            wait_for_approval=config.wait_for_approval if config else True,
-            approval_timeout_seconds=config.approval_timeout_seconds if config else 300.0,
-            approval_poll_interval_seconds=config.approval_poll_interval_seconds if config else 2.0,
-        )
-        results.append(GovernedClaudeAgentToolAsync(client, tool, tool_config))
-    return results
+) -> list[Any]:
+    """Like :func:`govern_claude_agent_tools`, with an ``AsyncSidClaw`` client."""
+    return [_govern(client, tool, _config_for(tool, config)) for tool in tools]

@@ -16,3 +16,30 @@ jobs:
       - run: pip install -e ".[dev]"
       - run: ruff check src/
       - run: pytest tests/ -v
+
+  # One job each: together, their requirements make pip pick very old versions.
+  frameworks:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        framework:
+          - claude-agent-sdk mcp>=2
+          - composio
+          - crewai
+          - google-adk
+          - llama-index-core
+          - openai-agents
+    env:
+      CREWAI_DISABLE_TELEMETRY: "true"
+      OTEL_SDK_DISABLED: "true"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -e ".[dev]"
+      - run: pip install -U $FRAMEWORK
+        env:
+          FRAMEWORK: ${{ matrix.framework }}
+      - run: pytest tests/test_middleware -v -rs
