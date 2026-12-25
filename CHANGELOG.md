@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.3.1 (2026-12-25)
+
+Fixed:
+- `govern_tool` and `govern_tools` for LangChain raised `ValueError: "StructuredTool" object has no field "invoke"` on every real LangChain tool. They now work with langchain-core 0.2, 0.3 and 1.x.
+- `run` and `arun` on a governed LangChain tool are evaluated too, not only `invoke` and `ainvoke`. Each call is evaluated once.
+- Sync-only LangChain tools can be called with `ainvoke` and `AsyncSidClaw`.
+- **Security:** CrewAI tools made with the `@tool` decorator skipped governance when called with `run` or `arun`, and class-based tools skipped it when they had an async `_arun`. Every path is now evaluated once.
+- Using the wrong client type raises `TypeError` instead of an `assert`, which `python -O` removes.
+
 ## 0.2.0 (2026-04-17)
 
 Telemetry + cost attribution parity with `@sidclaw/sdk@0.1.11`.
